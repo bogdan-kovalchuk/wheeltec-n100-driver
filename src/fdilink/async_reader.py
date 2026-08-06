@@ -1,0 +1,316 @@
+"""Asynchronous serial reader for WHEELTEC N100 telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Protocol, TypeAlias, cast
+
+import serial_asyncio  # type: ignore[import-untyped]
+
+from .codec import FrameDecoder
+from .models import AhrsSample, ImuSample, decode_ahrs, decode_imu
+from .protocol import PacketId
+
+N100Sample: TypeAlias = ImuSample | AhrsSample
+
+
+class AsyncStreamWriter(Protocol):
+    """Subset of ``asyncio.StreamWriter`` required by the reader."""
+
+    def close(self) -> None: ...
+
+    async def wait_closed(self) -> None: ...
+
+
+ConnectionFactory: TypeAlias = Callable[
+    [str, int], Awaitable[tuple[asyncio.StreamReader, AsyncStreamWriter]]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ReaderStats:
+    """Immutable snapshot of reader diagnostics."""
+
+    frames_received: int
+    imu_frames: int
+    ahrs_frames: int
+    unsupported_frames: int
+    dropped_samples: int
+    reconnects: int
+    connection_errors: int
+    eof_events: int
+    decoder_rejected_candidates: int
+    decoder_discarded_bytes: int
+    last_error: str | None
+
+    @property
+    def transport_errors(self) -> int:
+        """Backward-compatible alias for ``connection_errors``."""
+
+        return self.connection_errors
+
+    @property
+    def rejected_candidates(self) -> int:
+        """Return the number of candidates rejected by frame decoders."""
+
+        return self.decoder_rejected_candidates
+
+    @property
+    def discarded_bytes(self) -> int:
+        """Return the number of bytes discarded by frame decoders."""
+
+        return self.decoder_discarded_bytes
+
+
+@dataclass(slots=True)
+class _ReaderCounters:
+    frames_received: int = 0
+    imu_frames: int = 0
+    ahrs_frames: int = 0
+    unsupported_frames: int = 0
+    dropped_samples: int = 0
+    reconnects: int = 0
+    connection_errors: int = 0
+    eof_events: int = 0
+    rejected_candidates: int = 0
+    discarded_bytes: int = 0
+    last_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _EndOfSamples:
+    pass
+
+
+_END_OF_SAMPLES = _EndOfSamples()
+
+
+async def _open_serial_connection(
+    port: str, baudrate: int
+) -> tuple[asyncio.StreamReader, AsyncStreamWriter]:
+    connection = await serial_asyncio.open_serial_connection(url=port, baudrate=baudrate)
+    return cast(tuple[asyncio.StreamReader, AsyncStreamWriter], connection)
+
+
+class AsyncIMUReader:
+    """Read validated IMU and AHRS frames from an N100-compatible serial stream.
+
+    This single-consumer iterator drops the oldest queued sample when the queue
+    is full.
+    """
+
+    def __init__(
+        self,
+        port: str = "/dev/ttyUSB0",
+        baudrate: int = 921_600,
+        *,
+        queue_size: int = 32,
+        reconnect_delay: float = 0.5,
+        read_size: int = 1024,
+        connection_factory: ConnectionFactory | None = None,
+    ) -> None:
+        if isinstance(baudrate, bool) or not isinstance(baudrate, int) or baudrate <= 0:
+            raise ValueError("baudrate must be a positive integer")
+        if isinstance(queue_size, bool) or not isinstance(queue_size, int) or queue_size <= 0:
+            raise ValueError("queue_size must be a positive integer")
+        if isinstance(read_size, bool) or not isinstance(read_size, int) or read_size <= 0:
+            raise ValueError("read_size must be a positive integer")
+        if not math.isfinite(reconnect_delay) or reconnect_delay < 0:
+            raise ValueError("reconnect_delay must be finite and non-negative")
+
+        self.port = port
+        self.baudrate = baudrate
+        self.reconnect_delay = reconnect_delay
+        self.read_size = read_size
+        self._connection_factory = connection_factory or _open_serial_connection
+        self._queue: asyncio.Queue[N100Sample | _EndOfSamples] = asyncio.Queue(maxsize=queue_size)
+        self._task: asyncio.Task[None] | None = None
+        self._active_writer: AsyncStreamWriter | None = None
+        self._stopping = False
+        self._stopped = False
+        self._end_signalled = False
+        self._worker_error: BaseException | None = None
+        self._counters = _ReaderCounters()
+        self.latest_imu: ImuSample | None = None
+        self.latest_ahrs: AhrsSample | None = None
+
+    @property
+    def stats(self) -> ReaderStats:
+        """Return the current reader statistics."""
+
+        counters = self._counters
+        return ReaderStats(
+            frames_received=counters.frames_received,
+            imu_frames=counters.imu_frames,
+            ahrs_frames=counters.ahrs_frames,
+            unsupported_frames=counters.unsupported_frames,
+            dropped_samples=counters.dropped_samples,
+            reconnects=counters.reconnects,
+            connection_errors=counters.connection_errors,
+            eof_events=counters.eof_events,
+            decoder_rejected_candidates=counters.rejected_candidates,
+            decoder_discarded_bytes=counters.discarded_bytes,
+            last_error=counters.last_error,
+        )
+
+    @property
+    def is_running(self) -> bool:
+        """Return whether the serial worker is active."""
+
+        return self._task is not None and not self._task.done()
+
+    def start(self) -> None:
+        """Start the serial worker on the running event loop."""
+
+        if self.is_running:
+            return
+        if self._stopped:
+            raise RuntimeError("a stopped reader cannot be restarted")
+        self._task = asyncio.create_task(self._run(), name="fdilink-n100-reader")
+        self._task.add_done_callback(self._worker_finished)
+
+    async def stop(self) -> None:
+        """Stop the worker and wake any waiting consumer. Repeated calls are safe."""
+
+        if self._stopped:
+            return
+        self._stopping = True
+        self._stopped = True
+        task = self._task
+        try:
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            self._task = None
+            self._signal_end()
+
+    async def __aenter__(self) -> AsyncIMUReader:  # noqa: PYI034
+        self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_value, traceback
+        await self.stop()
+
+    def __aiter__(self) -> AsyncIMUReader:
+        return self
+
+    async def __anext__(self) -> N100Sample:
+        item = await self._queue.get()
+        if isinstance(item, _EndOfSamples):
+            if self._worker_error is not None:
+                raise self._worker_error
+            raise StopAsyncIteration
+        return item
+
+    async def _run(self) -> None:
+        while not self._stopping:
+            writer: AsyncStreamWriter | None = None
+            try:
+                reader, writer = await self._connection_factory(self.port, self.baudrate)
+                self._active_writer = writer
+                await self._read_stream(reader)
+                if self._stopping:
+                    return
+                self._counters.eof_events += 1
+                self._counters.last_error = "serial stream reached EOF"
+            except OSError as exc:
+                if self._stopping:
+                    return
+                self._counters.connection_errors += 1
+                self._counters.last_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                if writer is not None:
+                    await self._close_writer(writer)
+
+            if self._stopping:
+                return
+            self._counters.reconnects += 1
+            await asyncio.sleep(self.reconnect_delay)
+
+    async def _read_stream(self, reader: asyncio.StreamReader) -> None:
+        decoder = FrameDecoder()
+        while not self._stopping:
+            chunk = await reader.read(self.read_size)
+            if not chunk:
+                return
+
+            rejected_before = decoder.rejected_candidates
+            discarded_before = decoder.discarded_bytes
+            frames = decoder.feed(chunk)
+            self._counters.rejected_candidates += decoder.rejected_candidates - rejected_before
+            self._counters.discarded_bytes += decoder.discarded_bytes - discarded_before
+
+            for frame in frames:
+                self._counters.frames_received += 1
+                host_monotonic_s = time.monotonic()
+                if frame.packet_id == PacketId.IMU:
+                    imu_sample = decode_imu(frame, host_monotonic_s=host_monotonic_s)
+                    self.latest_imu = imu_sample
+                    self._counters.imu_frames += 1
+                    self._publish(imu_sample)
+                elif frame.packet_id == PacketId.AHRS:
+                    ahrs_sample = decode_ahrs(frame, host_monotonic_s=host_monotonic_s)
+                    self.latest_ahrs = ahrs_sample
+                    self._counters.ahrs_frames += 1
+                    self._publish(ahrs_sample)
+                else:
+                    self._counters.unsupported_frames += 1
+
+    def _publish(self, sample: N100Sample) -> None:
+        if self._queue.full():
+            self._queue.get_nowait()
+            self._counters.dropped_samples += 1
+        self._queue.put_nowait(sample)
+
+    async def _close_writer(self, writer: AsyncStreamWriter) -> None:
+        if self._active_writer is writer:
+            self._active_writer = None
+        try:
+            try:
+                writer.close()
+            finally:
+                await writer.wait_closed()
+        except OSError as exc:
+            self._counters.connection_errors += 1
+            self._counters.last_error = f"{type(exc).__name__}: {exc}"
+
+    def _worker_finished(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            self._worker_error = task.exception()
+        if not self._stopping:
+            self._signal_end()
+
+    def _signal_end(self) -> None:
+        if self._end_signalled:
+            return
+        self._end_signalled = True
+        if self._queue.full():
+            self._queue.get_nowait()
+        self._queue.put_nowait(_END_OF_SAMPLES)
+
+
+AsyncN100Reader = AsyncIMUReader
+
+
+__all__ = [
+    "AsyncIMUReader",
+    "AsyncN100Reader",
+    "ConnectionFactory",
+    "N100Sample",
+    "ReaderStats",
+]

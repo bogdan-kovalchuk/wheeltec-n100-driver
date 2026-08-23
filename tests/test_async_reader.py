@@ -206,6 +206,52 @@ async def test_stop_is_idempotent_closes_writer_and_wakes_blocked_iterator() -> 
 
 
 @pytest.mark.asyncio
+async def test_stop_during_reconnect_delay_wakes_iterator_without_retrying() -> None:
+    calls = 0
+
+    async def factory(_port: str, _baudrate: int) -> tuple[asyncio.StreamReader, FakeWriter]:
+        nonlocal calls
+        calls += 1
+        raise OSError("port unavailable")
+
+    reader = AsyncIMUReader(reconnect_delay=60, connection_factory=factory)
+    reader.start()
+    await wait_until(lambda: reader.stats.reconnects == 1)
+    waiting = asyncio.create_task(anext(reader))
+
+    await reader.stop()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(waiting, timeout=1)
+    assert calls == 1
+    assert reader.stats.connection_errors == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_with_full_queue_counts_discarded_sample() -> None:
+    hold = asyncio.Event()
+    calls = 0
+
+    async def factory(_port: str, _baudrate: int) -> tuple[asyncio.StreamReader, FakeWriter]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return stream_with(imu_frame(1)), FakeWriter()
+        await hold.wait()
+        raise AssertionError("unreachable")
+
+    reader = AsyncIMUReader(queue_size=1, reconnect_delay=0, connection_factory=factory)
+    reader.start()
+    await wait_until(lambda: reader.stats.imu_frames == 1)
+
+    await reader.stop()
+
+    assert reader.stats.dropped_samples == 1
+    with pytest.raises(StopAsyncIteration):
+        await anext(reader)
+
+
+@pytest.mark.asyncio
 async def test_programming_error_is_not_reconnected_or_hidden() -> None:
     calls = 0
 

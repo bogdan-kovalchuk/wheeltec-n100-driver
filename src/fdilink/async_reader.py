@@ -301,6 +301,7 @@ class AsyncIMUReader:
         self._end_signalled = True
         if self._queue.full():
             self._queue.get_nowait()
+            self._counters.dropped_samples += 1
         self._queue.put_nowait(_END_OF_SAMPLES)
 
 

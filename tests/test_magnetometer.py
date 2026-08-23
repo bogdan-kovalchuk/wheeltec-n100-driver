@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from threading import Event
+from typing import cast
 
 import pytest
 import serial
@@ -10,6 +11,7 @@ from fdilink import (
     MAGNETOMETER_CALIBRATION_2D_COMMAND,
     CalibrationEvent,
     CalibrationState,
+    N100CalibrationProtocolError,
     N100MagnetometerClient,
     N100PortBusyError,
     N100TransportError,
@@ -183,6 +185,66 @@ def test_partial_command_write_is_transport_error_and_serial_is_closed() -> None
 
     assert fake.writes == [MAGNETOMETER_CALIBRATION_2D_COMMAND]
     assert fake.closed
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "message"),
+    [
+        ("reset", "clear stale serial input"),
+        ("write", "write the 2D calibration command"),
+        ("read", "reading calibration status"),
+    ],
+)
+def test_serial_io_failures_are_typed_and_close_port(failure_stage: str, message: str) -> None:
+    class FailingSerial(FakeSerial):
+        def reset_input_buffer(self) -> None:
+            if failure_stage == "reset":
+                raise OSError("reset failed")
+            super().reset_input_buffer()
+
+        def write(self, data: bytes) -> int:
+            if failure_stage == "write":
+                raise serial.SerialException("write failed")
+            return super().write(data)
+
+        def readline(self) -> bytes:
+            if failure_stage == "read":
+                raise OSError("read failed")
+            return super().readline()
+
+    fake = FailingSerial()
+    client = N100MagnetometerClient("COM7", serial_factory=factory_for(fake))
+
+    with pytest.raises(N100TransportError, match=message):
+        client.calibrate_2d()
+
+    assert fake.closed
+
+
+def test_non_bytes_serial_line_is_protocol_error_and_closes_port() -> None:
+    class TextSerial(FakeSerial):
+        def readline(self) -> bytes:
+            return cast(bytes, "not bytes")
+
+    fake = TextSerial()
+    client = N100MagnetometerClient("COM7", serial_factory=factory_for(fake))
+
+    with pytest.raises(N100CalibrationProtocolError, match="must return bytes"):
+        client.calibrate_2d()
+
+    assert fake.closed
+
+
+def test_close_failure_is_transport_error() -> None:
+    class CloseFailureSerial(FakeSerial):
+        def close(self) -> None:
+            raise OSError("close failed")
+
+    fake = CloseFailureSerial([b"Now: 100 percent\r\n"])
+    client = N100MagnetometerClient("COM7", serial_factory=factory_for(fake), clock=lambda: 0.0)
+
+    with pytest.raises(N100TransportError, match="close serial port"):
+        client.calibrate_2d()
 
 
 def test_busy_port_retries_then_succeeds_without_real_sleep() -> None:

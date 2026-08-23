@@ -10,6 +10,7 @@ from fdilink import (
     CalibrationResult,
     CalibrationState,
     ImuSample,
+    N100TransportError,
     Vector3,
     cli,
 )
@@ -102,3 +103,15 @@ def test_keyboard_interrupt_is_clean(
 
     assert cli.main(["monitor", "COM7"]) == 130
     assert capsys.readouterr().err == "Stopped.\n"
+
+
+def test_transport_error_returns_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failed(_port: str, _baudrate: int, _timeout: int) -> int:
+        raise N100TransportError("serial failed")
+
+    monkeypatch.setattr(cli, "_calibrate", failed)
+
+    assert cli.main(["calibrate", "COM7"]) == 1
+    assert capsys.readouterr().err == "Error: serial failed\n"

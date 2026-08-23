@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from typing import Self
 
 import pytest
 
@@ -30,7 +29,7 @@ def test_monitor_uses_options_prints_samples_and_stops_at_count(
         def __init__(self, port: str, baudrate: int) -> None:
             settings.append((port, baudrate))
 
-        async def __aenter__(self) -> Self:
+        async def __aenter__(self) -> FakeReader:  # noqa: PYI034
             return self
 
         async def __aexit__(self, *_args: object) -> None:

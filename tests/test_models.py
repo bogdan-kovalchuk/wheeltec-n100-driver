@@ -59,6 +59,16 @@ def test_decode_exact_ahrs_fields_and_signed_timestamp() -> None:
 
 def test_typed_decoder_rejects_wrong_packet_id() -> None:
     ahrs = FDILinkFrame(PacketId.AHRS, sequence=1, payload=bytes(48))
+    imu = FDILinkFrame(PacketId.IMU, sequence=2, payload=bytes(56))
 
     with pytest.raises(PacketTypeError):
         decode_imu(ahrs)
+    with pytest.raises(PacketTypeError):
+        decode_ahrs(imu)
+
+
+def test_typed_decoder_rejects_non_frame_input() -> None:
+    with pytest.raises(TypeError, match="FDILinkFrame"):
+        decode_imu(bytes(56))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="FDILinkFrame"):
+        decode_ahrs(bytes(48))  # type: ignore[arg-type]

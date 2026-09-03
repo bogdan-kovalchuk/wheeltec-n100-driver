@@ -95,6 +95,8 @@ def decode_ahrs(frame: FDILinkFrame, *, host_monotonic_s: float | None = None) -
 
 
 def _require_packet(frame: FDILinkFrame, packet_id: PacketId, payload_length: int) -> None:
+    if not isinstance(frame, FDILinkFrame):
+        raise TypeError("frame must be FDILinkFrame")
     if frame.packet_id != packet_id:
         raise PacketTypeError(
             f"decoder for packet 0x{packet_id:02X} received packet 0x{frame.packet_id:02X}"

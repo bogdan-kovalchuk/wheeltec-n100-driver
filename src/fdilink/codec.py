@@ -50,14 +50,46 @@ class PayloadChecksumError(ChecksumError):
     """The CRC16 protecting the payload is invalid."""
 
 
+def _build_crc8_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for byte in range(256):
+        value = byte
+        for _ in range(8):
+            value = (value >> 1) ^ 0x8C if value & 1 else value >> 1
+        table.append(value)
+    return tuple(table)
+
+
+def _build_crc16_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for byte in range(256):
+        value = byte << 8
+        for _ in range(8):
+            value = ((value << 1) ^ 0x1021) & 0xFFFF if value & 0x8000 else (value << 1) & 0xFFFF
+        table.append(value)
+    return tuple(table)
+
+
+_CRC8_TABLE = _build_crc8_table()
+_CRC16_TABLE = _build_crc16_table()
+
+
+def _as_byte_view(data: ReadableBuffer, name: str) -> memoryview:
+    if isinstance(data, (bytes, bytearray)):
+        return memoryview(data)
+    if isinstance(data, memoryview):
+        if data.ndim != 1 or data.format != "B":
+            raise TypeError(f"{name} must be a 1-D unsigned byte memoryview")
+        return data if data.c_contiguous else memoryview(data.tobytes())
+    raise TypeError(f"{name} must be bytes, bytearray, or memoryview")
+
+
 def crc8(data: ReadableBuffer) -> int:
     """Return the reflected CRC8 used by the four-byte FDI-Link header."""
 
     value = 0
-    for byte in data:
-        value ^= byte
-        for _ in range(8):
-            value = (value >> 1) ^ 0x8C if value & 1 else value >> 1
+    for byte in _as_byte_view(data, "data"):
+        value = _CRC8_TABLE[value ^ byte]
     return value
 
 
@@ -65,10 +97,8 @@ def crc16(data: ReadableBuffer) -> int:
     """Return the payload CRC16 (poly 0x1021, init 0, no reflection/xorout)."""
 
     value = 0
-    for byte in data:
-        value ^= byte << 8
-        for _ in range(8):
-            value = ((value << 1) ^ 0x1021) & 0xFFFF if value & 0x8000 else (value << 1) & 0xFFFF
+    for byte in _as_byte_view(data, "data"):
+        value = ((value << 8) & 0xFFFF) ^ _CRC16_TABLE[((value >> 8) ^ byte) & 0xFF]
     return value
 
 
@@ -125,7 +155,7 @@ def build_frame(packet_id: int, payload: ReadableBuffer, *, sequence: int = 0) -
 
     _validate_byte("packet_id", packet_id)
     _validate_byte("sequence", sequence)
-    payload_bytes = bytes(payload)
+    payload_bytes = _as_byte_view(payload, "payload").tobytes()
     _validate_payload_length(len(payload_bytes))
     _validate_known_payload_length(packet_id, len(payload_bytes))
 
@@ -142,7 +172,7 @@ def build_frame(packet_id: int, payload: ReadableBuffer, *, sequence: int = 0) -
 def parse_frame(data: ReadableBuffer) -> FDILinkFrame:
     """Parse and validate one complete wire frame."""
 
-    raw = bytes(data)
+    raw = _as_byte_view(data, "data").tobytes()
     if len(raw) < MIN_FRAME_LENGTH:
         raise FrameLengthError(f"frame requires at least {MIN_FRAME_LENGTH} bytes, got {len(raw)}")
     if raw[0] != FRAME_START:
@@ -193,7 +223,7 @@ class FrameDecoder:
     def feed(self, chunk: ReadableBuffer) -> list[FDILinkFrame]:
         """Consume a chunk and return all complete valid frames it contains."""
 
-        self._buffer.extend(chunk)
+        self._buffer.extend(_as_byte_view(chunk, "chunk"))
         frames: list[FDILinkFrame] = []
 
         while self._buffer:
@@ -230,14 +260,15 @@ class FrameDecoder:
                 self._reject_candidate()
                 continue
 
-            candidate = bytes(self._buffer[:frame_length])
-            try:
-                frame = parse_frame(candidate)
-            except FDILinkError:
+            payload = bytes(self._buffer[7 : frame_length - 1])
+            expected_crc16 = (self._buffer[5] << 8) | self._buffer[6]
+            if crc16(payload) != expected_crc16:
                 self._reject_candidate()
                 continue
 
-            frames.append(frame)
+            frames.append(
+                FDILinkFrame(packet_id=packet_id, sequence=self._buffer[3], payload=payload)
+            )
             del self._buffer[:frame_length]
 
         return frames

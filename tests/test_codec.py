@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import array
+
 import pytest
 
 from fdilink import (
@@ -173,3 +175,63 @@ def test_stream_decoder_validates_unknown_packet_checksums() -> None:
     decoder = FrameDecoder()
     assert decoder.feed(raw) == []
     assert decoder.rejected_candidates >= 1
+
+
+def test_table_crcs_match_bitwise_reference_for_all_byte_values() -> None:
+    for byte in range(256):
+        ref8 = byte
+        for _ in range(8):
+            ref8 = (ref8 >> 1) ^ 0x8C if ref8 & 1 else ref8 >> 1
+        assert crc8(bytes((byte,))) == ref8
+
+        ref16 = byte << 8
+        for _ in range(8):
+            ref16 = ((ref16 << 1) ^ 0x1021) & 0xFFFF if ref16 & 0x8000 else (ref16 << 1) & 0xFFFF
+        assert crc16(bytes((byte,))) == ref16
+
+    sample = bytes(range(256))
+    assert crc8(memoryview(sample)) == crc8(bytearray(sample))
+    assert crc16(memoryview(sample)) == crc16(bytearray(sample))
+
+    strided = memoryview(b"a1b2c3d4")[::2]
+    assert crc8(strided) == crc8(b"abcd")
+    assert crc16(strided) == crc16(b"abcd")
+    assert build_frame(0x77, strided, sequence=2) == build_frame(0x77, b"abcd", sequence=2)
+    interleaved = bytearray()
+    for byte in build_frame(0x77, b"abcd", sequence=2):
+        interleaved.extend((byte, 0x00))
+    strided_frame = memoryview(interleaved)[::2]
+    assert parse_frame(strided_frame) == FDILinkFrame(packet_id=0x77, sequence=2, payload=b"abcd")
+    assert FrameDecoder().feed(strided_frame) == [
+        FDILinkFrame(packet_id=0x77, sequence=2, payload=b"abcd")
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [10, "abc", [1, 2, 3], None, memoryview(array.array("H", [0x0102, 0x0304]))],
+)
+def test_codec_functions_reject_non_buffer_inputs(bad_input: object) -> None:
+    with pytest.raises(TypeError):
+        crc8(bad_input)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        crc16(bad_input)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        build_frame(0x77, bad_input)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        parse_frame(bad_input)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        FrameDecoder().feed(bad_input)  # type: ignore[arg-type]
+
+
+def test_stream_decoder_reset_clears_buffer_and_counters() -> None:
+    decoder = FrameDecoder()
+    decoder.feed(b"noise\xfc\x77\x05\x00")
+    assert decoder.discarded_bytes == 5
+    assert decoder.buffered_bytes == b"\xfc\x77\x05\x00"
+
+    decoder.reset()
+
+    assert decoder.buffered_bytes == b""
+    assert decoder.discarded_bytes == 0
+    assert decoder.rejected_candidates == 0

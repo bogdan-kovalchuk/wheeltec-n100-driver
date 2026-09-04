@@ -268,3 +268,49 @@ async def test_programming_error_is_not_reconnected_or_hidden() -> None:
     assert calls == 1
     with pytest.raises(RuntimeError, match="factory bug"):
         await reader.stop()
+
+
+@pytest.mark.asyncio
+async def test_repeated_anext_after_stop_does_not_hang() -> None:
+    reader = AsyncIMUReader(connection_factory=lambda _p, _b: asyncio.Future())  # type: ignore[arg-type,return-value]
+    await reader.stop()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(reader), timeout=1)
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(reader), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_writer_close_oserror_during_stop_is_not_counted_as_connection_error() -> None:
+    stream = asyncio.StreamReader()
+    connected = asyncio.Event()
+
+    class FailingCloseWriter(FakeWriter):
+        async def wait_closed(self) -> None:
+            await super().wait_closed()
+            raise OSError("port already gone")
+
+    writer = FailingCloseWriter()
+
+    async def factory(_port: str, _baudrate: int) -> tuple[asyncio.StreamReader, FakeWriter]:
+        connected.set()
+        return stream, writer
+
+    reader = AsyncIMUReader(connection_factory=factory)
+    reader.start()
+    await asyncio.wait_for(connected.wait(), timeout=1)
+
+    await reader.stop()
+
+    assert writer.closed
+    assert writer.wait_closed_calls == 1
+    assert reader.stats.connection_errors == 0
+    assert reader.stats.last_error is None
+
+
+def test_async_reader_validates_port_and_bool_reconnect_delay() -> None:
+    with pytest.raises(ValueError, match="port"):
+        AsyncIMUReader("   ")
+    with pytest.raises(ValueError, match="reconnect_delay"):
+        AsyncIMUReader("COM7", reconnect_delay=True)

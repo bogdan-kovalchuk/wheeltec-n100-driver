@@ -157,6 +157,13 @@ def parse_calibration_line(line: bytes | str) -> CalibrationEvent | None:
     return CalibrationEvent(state, text, progress)
 
 
+def _validate_real_bound(name: str, value: float, *, allow_zero: bool) -> None:
+    invalid_type = isinstance(value, bool) or not isinstance(value, (int, float))
+    if invalid_type or not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
+        requirement = "finite and non-negative" if allow_zero else "finite and positive"
+        raise ValueError(f"{name} must be {requirement}")
+
+
 class N100MagnetometerClient:
     """Blocking client for the documented N100 2D calibration."""
 
@@ -173,16 +180,15 @@ class N100MagnetometerClient:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        if not isinstance(port, str) or not port.strip():
+            raise ValueError("port must be a non-empty string")
         if isinstance(baudrate, bool) or not isinstance(baudrate, int) or baudrate <= 0:
             raise ValueError("baudrate must be a positive integer")
-        if not math.isfinite(read_poll_interval) or read_poll_interval <= 0:
-            raise ValueError("read_poll_interval must be finite and positive")
-        if not math.isfinite(write_timeout) or write_timeout <= 0:
-            raise ValueError("write_timeout must be finite and positive")
+        _validate_real_bound("read_poll_interval", read_poll_interval, allow_zero=False)
+        _validate_real_bound("write_timeout", write_timeout, allow_zero=False)
         if isinstance(busy_retries, bool) or not isinstance(busy_retries, int) or busy_retries < 0:
             raise ValueError("busy_retries must be a non-negative integer")
-        if not math.isfinite(busy_retry_delay) or busy_retry_delay < 0:
-            raise ValueError("busy_retry_delay must be finite and non-negative")
+        _validate_real_bound("busy_retry_delay", busy_retry_delay, allow_zero=True)
 
         self.port = port
         self.baudrate = baudrate
@@ -209,8 +215,7 @@ class N100MagnetometerClient:
         handles saving and exit.
         """
 
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be finite and positive")
+        _validate_real_bound("timeout", timeout, allow_zero=False)
         if self._cancelled(cancel_event):
             return CalibrationResult(CalibrationState.CANCELLED, ())
 
@@ -246,7 +251,9 @@ class N100MagnetometerClient:
                     timeout=self.read_poll_interval,
                     write_timeout=self.write_timeout,
                 )
-            except serial.SerialException as exc:
+            except (OSError, serial.SerialException) as exc:
+                if self._cancelled(cancel_event):
+                    return None
                 if attempt == self.busy_retries:
                     raise N100PortBusyError(
                         f"could not open serial port {self.port!r} after {attempt + 1} attempt(s)"

@@ -114,13 +114,20 @@ class AsyncIMUReader:
         read_size: int = 1024,
         connection_factory: ConnectionFactory | None = None,
     ) -> None:
+        if not isinstance(port, str) or not port.strip():
+            raise ValueError("port must be a non-empty string")
         if isinstance(baudrate, bool) or not isinstance(baudrate, int) or baudrate <= 0:
             raise ValueError("baudrate must be a positive integer")
         if isinstance(queue_size, bool) or not isinstance(queue_size, int) or queue_size <= 0:
             raise ValueError("queue_size must be a positive integer")
         if isinstance(read_size, bool) or not isinstance(read_size, int) or read_size <= 0:
             raise ValueError("read_size must be a positive integer")
-        if not math.isfinite(reconnect_delay) or reconnect_delay < 0:
+        if (
+            isinstance(reconnect_delay, bool)
+            or not isinstance(reconnect_delay, (int, float))
+            or not math.isfinite(reconnect_delay)
+            or reconnect_delay < 0
+        ):
             raise ValueError("reconnect_delay must be finite and non-negative")
 
         self.port = port
@@ -130,10 +137,10 @@ class AsyncIMUReader:
         self._connection_factory = connection_factory or _open_serial_connection
         self._queue: asyncio.Queue[N100Sample | _EndOfSamples] = asyncio.Queue(maxsize=queue_size)
         self._task: asyncio.Task[None] | None = None
-        self._active_writer: AsyncStreamWriter | None = None
         self._stopping = False
         self._stopped = False
         self._end_signalled = False
+        self._exhausted = False
         self._worker_error: BaseException | None = None
         self._counters = _ReaderCounters()
         self.latest_imu: ImuSample | None = None
@@ -210,8 +217,11 @@ class AsyncIMUReader:
         return self
 
     async def __anext__(self) -> N100Sample:
+        if self._exhausted:
+            raise StopAsyncIteration
         item = await self._queue.get()
         if isinstance(item, _EndOfSamples):
+            self._exhausted = True
             if self._worker_error is not None:
                 raise self._worker_error
             raise StopAsyncIteration
@@ -222,7 +232,6 @@ class AsyncIMUReader:
             writer: AsyncStreamWriter | None = None
             try:
                 reader, writer = await self._connection_factory(self.port, self.baudrate)
-                self._active_writer = writer
                 await self._read_stream(reader)
                 if self._stopping:
                     return
@@ -278,16 +287,15 @@ class AsyncIMUReader:
         self._queue.put_nowait(sample)
 
     async def _close_writer(self, writer: AsyncStreamWriter) -> None:
-        if self._active_writer is writer:
-            self._active_writer = None
         try:
             try:
                 writer.close()
             finally:
                 await writer.wait_closed()
         except OSError as exc:
-            self._counters.connection_errors += 1
-            self._counters.last_error = f"{type(exc).__name__}: {exc}"
+            if not self._stopping:
+                self._counters.connection_errors += 1
+                self._counters.last_error = f"{type(exc).__name__}: {exc}"
 
     def _worker_finished(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled():
@@ -311,6 +319,7 @@ AsyncN100Reader = AsyncIMUReader
 __all__ = [
     "AsyncIMUReader",
     "AsyncN100Reader",
+    "AsyncStreamWriter",
     "ConnectionFactory",
     "N100Sample",
     "ReaderStats",

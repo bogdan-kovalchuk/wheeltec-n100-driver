@@ -319,3 +319,67 @@ def test_serial_closes_when_event_callback_raises() -> None:
         client.calibrate_2d(on_event=broken_callback)
 
     assert fake.closed
+
+
+def test_busy_port_retries_oserror_and_respects_cancel_during_backoff() -> None:
+    cancel_event = Event()
+    attempts = 0
+
+    def factory(**_settings: object) -> FakeSerial:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("device busy")
+
+    def sleep_then_cancel(_delay: float) -> None:
+        cancel_event.set()
+
+    client = N100MagnetometerClient(
+        "COM8",
+        busy_retries=3,
+        busy_retry_delay=0.1,
+        serial_factory=factory,
+        sleep=sleep_then_cancel,
+    )
+
+    result = client.calibrate_2d(cancel_event=cancel_event)
+
+    assert result.state is CalibrationState.CANCELLED
+    assert result.events == ()
+    assert attempts == 1
+
+
+def test_cancel_during_open_attempt_skips_backoff_sleep() -> None:
+    cancel_event = Event()
+    sleeps: list[float] = []
+
+    def factory(**_settings: object) -> FakeSerial:
+        cancel_event.set()
+        raise PermissionError("device busy")
+
+    client = N100MagnetometerClient(
+        "COM8",
+        busy_retries=3,
+        busy_retry_delay=1.0,
+        serial_factory=factory,
+        sleep=sleeps.append,
+    )
+
+    result = client.calibrate_2d(cancel_event=cancel_event)
+
+    assert result.state is CalibrationState.CANCELLED
+    assert sleeps == []
+
+
+def test_client_validates_port_and_rejects_bool_timing_parameters() -> None:
+    with pytest.raises(ValueError, match="port"):
+        N100MagnetometerClient("  ")
+    with pytest.raises(ValueError, match="read_poll_interval"):
+        N100MagnetometerClient("COM7", read_poll_interval=True)
+    with pytest.raises(ValueError, match="write_timeout"):
+        N100MagnetometerClient("COM7", write_timeout=True)
+    with pytest.raises(ValueError, match="busy_retry_delay"):
+        N100MagnetometerClient("COM7", busy_retry_delay=False)
+
+    client = N100MagnetometerClient("COM7", serial_factory=factory_for(FakeSerial()))
+    with pytest.raises(ValueError, match="timeout"):
+        client.calibrate_2d(timeout=True)

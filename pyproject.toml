@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wheeltec-n100-driver"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Python driver for the WHEELTEC N100 IMU/AHRS sensor"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -45,17 +45,24 @@ Homepage = "https://github.com/bogdan-kovalchuk/wheeltec-n100-driver"
 Repository = "https://github.com/bogdan-kovalchuk/wheeltec-n100-driver"
 Issues = "https://github.com/bogdan-kovalchuk/wheeltec-n100-driver/issues"
 
+[tool.hatch.version]
+path = "src/fdilink/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/fdilink"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
 
 [tool.mypy]
 python_version = "3.10"

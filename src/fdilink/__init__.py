@@ -1,6 +1,13 @@
 """FDI-Link framing and typed WHEELTEC N100 telemetry models."""
 
-from .async_reader import AsyncIMUReader, AsyncN100Reader, N100Sample, ReaderStats
+from .async_reader import (
+    AsyncIMUReader,
+    AsyncN100Reader,
+    AsyncStreamWriter,
+    ConnectionFactory,
+    N100Sample,
+    ReaderStats,
+)
 from .codec import (
     ChecksumError,
     FDILinkCodec,
@@ -74,11 +81,13 @@ __all__ = [
     "AhrsSample",
     "AsyncIMUReader",
     "AsyncN100Reader",
+    "AsyncStreamWriter",
     "AxisSign",
     "CalibrationEvent",
     "CalibrationResult",
     "CalibrationState",
     "ChecksumError",
+    "ConnectionFactory",
     "EulerAngles",
     "EulerTransform",
     "FDILinkCodec",

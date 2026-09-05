@@ -5,12 +5,16 @@ from collections.abc import AsyncIterator, Callable
 import pytest
 
 from fdilink import (
+    AhrsSample,
     CalibrationEvent,
     CalibrationResult,
     CalibrationState,
+    EulerAngles,
     ImuSample,
     N100TransportError,
+    Quaternion,
     Vector3,
+    __version__,
     cli,
 )
 
@@ -114,3 +118,54 @@ def test_transport_error_returns_failure(
 
     assert cli.main(["calibrate", "COM7"]) == 1
     assert capsys.readouterr().err == "Error: serial failed\n"
+
+
+def test_monitor_formats_ahrs_samples(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sample = AhrsSample(
+        angular_rate_rad_s=Vector3(0.1, 0.2, 0.3),
+        orientation_rad=EulerAngles(0.25, -0.5, 1.5),
+        quaternion=Quaternion(1.0, 0.0, 0.0, 0.0),
+        timestamp_us=456,
+        sequence=7,
+    )
+
+    class FakeReader:
+        def __init__(self, _port: str, _baudrate: int) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeReader:  # noqa: PYI034
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            pass
+
+        async def __aiter__(self) -> AsyncIterator[AhrsSample]:
+            yield sample
+
+    monkeypatch.setattr(cli, "AsyncIMUReader", FakeReader)
+
+    assert cli.main(["monitor", "COM7", "--count", "1"]) == 0
+    assert capsys.readouterr().out == (
+        "AHRS seq=7 rate=(0.100,0.200,0.300) rad/s rph=(0.250,-0.500,1.500) rad\n"
+    )
+
+
+def test_cli_version_and_argument_validation(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as version_exit:
+        cli.main(["--version"])
+    assert version_exit.value.code == 0
+    assert capsys.readouterr().out.strip() == f"fdilink {__version__}"
+
+    with pytest.raises(SystemExit) as bad_baud_exit:
+        cli.main(["monitor", "COM7", "--baudrate", "abc"])
+    assert bad_baud_exit.value.code == 2
+    bad_baud_err = capsys.readouterr().err
+    assert "positive integer" in bad_baud_err
+    assert "_positive_int" not in bad_baud_err
+
+    with pytest.raises(SystemExit) as empty_port_exit:
+        cli.main(["monitor", "   "])
+    assert empty_port_exit.value.code == 2
+    assert "non-empty string" in capsys.readouterr().err

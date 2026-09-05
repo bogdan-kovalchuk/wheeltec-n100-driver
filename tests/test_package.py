@@ -1,3 +1,5 @@
+from importlib import resources
+
 import fdilink
 
 
@@ -15,6 +17,8 @@ def test_package_exposes_key_driver_api() -> None:
     assert fdilink.AsyncN100Reader is fdilink.AsyncIMUReader
     for name in (
         "AhrsSample",
+        "AsyncStreamWriter",
+        "ConnectionFactory",
         "EulerTransform",
         "FrameDecoder",
         "ImuSample",
@@ -22,3 +26,7 @@ def test_package_exposes_key_driver_api() -> None:
     ):
         assert name in fdilink.__all__
         assert getattr(fdilink, name) is not None
+
+
+def test_package_includes_py_typed_marker() -> None:
+    assert resources.files("fdilink").joinpath("py.typed").is_file()

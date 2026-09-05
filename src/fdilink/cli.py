@@ -7,6 +7,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
+from . import __version__
 from .async_reader import AsyncIMUReader
 from .magnetometer import (
     CalibrationEvent,
@@ -18,8 +19,17 @@ from .models import AhrsSample, ImuSample, Vector3
 DEFAULT_BAUDRATE = 921_600
 
 
+def _non_empty_port(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("port must be a non-empty string")
+    return value
+
+
 def _positive_int(value: str) -> int:
-    number = int(value)
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a positive integer") from exc
     if number <= 0:
         raise argparse.ArgumentTypeError("value must be a positive integer")
     return number
@@ -27,11 +37,15 @@ def _positive_int(value: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fdilink", description="Read a WHEELTEC N100 sensor.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     monitor = subparsers.add_parser("monitor", help="print live IMU and AHRS samples")
     monitor.add_argument(
-        "port", metavar="PORT", help="serial port, for example COM7 or /dev/ttyUSB0"
+        "port",
+        metavar="PORT",
+        type=_non_empty_port,
+        help="serial port, for example COM7 or /dev/ttyUSB0",
     )
     monitor.add_argument("--baudrate", type=_positive_int, default=DEFAULT_BAUDRATE)
     monitor.add_argument("--count", type=_positive_int, help="stop after this many samples")
@@ -40,7 +54,10 @@ def _parser() -> argparse.ArgumentParser:
         "calibrate", help="run documented 2D magnetometer calibration"
     )
     calibrate.add_argument(
-        "port", metavar="PORT", help="serial port, for example COM7 or /dev/ttyUSB0"
+        "port",
+        metavar="PORT",
+        type=_non_empty_port,
+        help="serial port, for example COM7 or /dev/ttyUSB0",
     )
     calibrate.add_argument("--baudrate", type=_positive_int, default=DEFAULT_BAUDRATE)
     calibrate.add_argument("--timeout", type=_positive_int, default=180, metavar="SECONDS")
@@ -69,7 +86,7 @@ async def _monitor(port: str, baudrate: int, count: int | None) -> int:
     received = 0
     async with AsyncIMUReader(port, baudrate) as reader:
         async for sample in reader:
-            print(_format_sample(sample))
+            print(_format_sample(sample), flush=True)
             received += 1
             if count is not None and received >= count:
                 break
@@ -78,9 +95,9 @@ async def _monitor(port: str, baudrate: int, count: int | None) -> int:
 
 def _print_calibration_event(event: CalibrationEvent) -> None:
     if event.progress_percent is None:
-        print("Calibration acknowledged.")
+        print("Calibration acknowledged.", flush=True)
     else:
-        print(f"Calibration progress: {event.progress_percent}%")
+        print(f"Calibration progress: {event.progress_percent}%", flush=True)
 
 
 def _calibrate(port: str, baudrate: int, timeout: int) -> int:

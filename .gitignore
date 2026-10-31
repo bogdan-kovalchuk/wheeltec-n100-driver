@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.hypothesis/
 
 # Virtual environments
 .venv/
@@ -17,6 +18,12 @@ dist/
 # Coverage and tooling
 .coverage
 htmlcov/
+
+# Reports and captures written by the documented commands in a working copy. A live capture holds
+# its start time, the port name and raw telemetry.
+*-report/
+/*.csv
+/*.bin
 
 # Editors and operating systems
 .idea/

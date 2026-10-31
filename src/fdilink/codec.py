@@ -107,11 +107,16 @@ def _validate_byte(name: str, value: int) -> None:
         raise ValueError(f"{name} must be an integer from 0 to 255")
 
 
-def _validate_known_payload_length(packet_id: int, payload_length: int) -> None:
+def _known_payload_length_matches(packet_id: int, payload_length: int) -> bool:
     expected = KNOWN_PAYLOAD_LENGTHS.get(packet_id)
-    if expected is not None and payload_length != expected:
+    return expected is None or payload_length == expected
+
+
+def _validate_known_payload_length(packet_id: int, payload_length: int) -> None:
+    if not _known_payload_length_matches(packet_id, payload_length):
         raise KnownPacketLengthError(
-            f"packet 0x{packet_id:02X} requires {expected} payload bytes, got {payload_length}"
+            f"packet 0x{packet_id:02X} requires {KNOWN_PAYLOAD_LENGTHS[packet_id]} payload bytes, "
+            f"got {payload_length}"
         )
 
 
@@ -201,11 +206,21 @@ def parse_frame(data: ReadableBuffer) -> FDILinkFrame:
 
 @dataclass(slots=True)
 class FrameDecoder:
-    """Extract validated frames from arbitrary serial byte chunks."""
+    """Extract validated frames from arbitrary serial byte chunks.
+
+    Counters: ``discarded_bytes`` counts bytes that did not end up in a valid frame;
+    ``rejected_candidates`` counts start bytes that did not begin a valid frame, for any
+    reason. Of those, ``header_checksum_errors`` failed the header CRC8 (a start byte value in
+    noise or inside a payload fails it too) and ``payload_checksum_errors`` had a valid header,
+    length and end marker but failed the payload CRC16 (as a rule a damaged frame, rarely a
+    chance match). Call :meth:`finish` when the stream has ended.
+    """
 
     _buffer: bytearray = field(default_factory=bytearray, init=False, repr=False)
     discarded_bytes: int = field(default=0, init=False)
     rejected_candidates: int = field(default=0, init=False)
+    header_checksum_errors: int = field(default=0, init=False)
+    payload_checksum_errors: int = field(default=0, init=False)
 
     @property
     def buffered_bytes(self) -> bytes:
@@ -219,6 +234,8 @@ class FrameDecoder:
         self._buffer.clear()
         self.discarded_bytes = 0
         self.rejected_candidates = 0
+        self.header_checksum_errors = 0
+        self.payload_checksum_errors = 0
 
     def feed(self, chunk: ReadableBuffer) -> list[FDILinkFrame]:
         """Consume a chunk and return all complete valid frames it contains."""
@@ -240,6 +257,7 @@ class FrameDecoder:
                 break
 
             if crc8(self._buffer[:4]) != self._buffer[4]:
+                self.header_checksum_errors += 1
                 self._reject_candidate()
                 continue
 
@@ -248,8 +266,7 @@ class FrameDecoder:
             if payload_length < MIN_PAYLOAD_LENGTH:
                 self._reject_candidate()
                 continue
-            expected_payload_length = KNOWN_PAYLOAD_LENGTHS.get(packet_id)
-            if expected_payload_length is not None and payload_length != expected_payload_length:
+            if not _known_payload_length_matches(packet_id, payload_length):
                 self._reject_candidate()
                 continue
 
@@ -263,6 +280,7 @@ class FrameDecoder:
             payload = bytes(self._buffer[7 : frame_length - 1])
             expected_crc16 = (self._buffer[5] << 8) | self._buffer[6]
             if crc16(payload) != expected_crc16:
+                self.payload_checksum_errors += 1
                 self._reject_candidate()
                 continue
 
@@ -272,6 +290,37 @@ class FrameDecoder:
             del self._buffer[:frame_length]
 
         return frames
+
+    def finish(self) -> list[FDILinkFrame]:
+        """Return the complete valid frames held back behind an unfinished one at the end of input.
+
+        A start byte with a valid header checksum by chance makes :meth:`feed` wait for the rest
+        of a frame that does not exist. Once no more bytes can come, such a candidate is rejected
+        if a complete valid frame follows it. Without one, the bytes stay in ``buffered_bytes``
+        as an incomplete frame.
+        """
+
+        frames: list[FDILinkFrame] = []
+        ahead = self._copy()
+        while ahead._buffer:
+            ahead._reject_candidate()
+            found = ahead.feed(b"")
+            if found:
+                frames.extend(found)
+                self._take_state(ahead)
+        return frames
+
+    def _copy(self) -> FrameDecoder:
+        copy = FrameDecoder()
+        copy._take_state(self)
+        return copy
+
+    def _take_state(self, other: FrameDecoder) -> None:
+        self._buffer = bytearray(other._buffer)
+        self.discarded_bytes = other.discarded_bytes
+        self.rejected_candidates = other.rejected_candidates
+        self.header_checksum_errors = other.header_checksum_errors
+        self.payload_checksum_errors = other.payload_checksum_errors
 
     def _reject_candidate(self) -> None:
         self.rejected_candidates += 1

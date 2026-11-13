@@ -39,3 +39,9 @@ def test_euler_transform_rejects_non_finite_offsets(offset: float) -> None:
 def test_euler_transform_only_accepts_euler_angles() -> None:
     with pytest.raises(TypeError, match="EulerAngles"):
         EulerTransform().apply(Quaternion(1.0, 0.0, 0.0, 0.0))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("offset", ["0.5", None, True, 1j])
+def test_euler_transform_rejects_non_real_offsets(offset: object) -> None:
+    with pytest.raises(TypeError, match="pitch_offset_rad"):
+        EulerTransform(pitch_offset_rad=offset)  # type: ignore[arg-type]

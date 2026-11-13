@@ -34,7 +34,11 @@ ConnectionFactory: TypeAlias = Callable[
 
 @dataclass(frozen=True, slots=True)
 class ReaderStats:
-    """Immutable snapshot of reader diagnostics."""
+    """Immutable snapshot of reader diagnostics.
+
+    The two checksum counters and ``connections_opened`` (how often the port was opened) come
+    last and default to 0, so code that builds a ``ReaderStats`` without them still works.
+    """
 
     frames_received: int
     imu_frames: int
@@ -47,10 +51,13 @@ class ReaderStats:
     decoder_rejected_candidates: int
     decoder_discarded_bytes: int
     last_error: str | None
+    decoder_header_checksum_errors: int = 0
+    decoder_payload_checksum_errors: int = 0
+    connections_opened: int = 0
 
     @property
     def transport_errors(self) -> int:
-        """Backward-compatible alias for ``connection_errors``."""
+        """Alias for ``connection_errors``."""
 
         return self.connection_errors
 
@@ -79,6 +86,9 @@ class _ReaderCounters:
     eof_events: int = 0
     rejected_candidates: int = 0
     discarded_bytes: int = 0
+    header_checksum_errors: int = 0
+    payload_checksum_errors: int = 0
+    connections_opened: int = 0
     last_error: str | None = None
 
 
@@ -101,7 +111,10 @@ class AsyncIMUReader:
     """Read validated IMU and AHRS frames from an N100-compatible serial stream.
 
     This single-consumer iterator drops the oldest queued sample when the queue
-    is full.
+    is full. It reconnects after an EOF or a serial error. With
+    ``max_connect_failures`` set, it ends with ``ConnectionError`` after that many
+    consecutive failed attempts to open the port; ``None`` retries without limit.
+    A reader that was stopped or ended with an error cannot be started again.
     """
 
     def __init__(
@@ -112,6 +125,7 @@ class AsyncIMUReader:
         queue_size: int = 32,
         reconnect_delay: float = 0.5,
         read_size: int = 1024,
+        max_connect_failures: int | None = None,
         connection_factory: ConnectionFactory | None = None,
     ) -> None:
         if not isinstance(port, str) or not port.strip():
@@ -129,19 +143,28 @@ class AsyncIMUReader:
             or reconnect_delay < 0
         ):
             raise ValueError("reconnect_delay must be finite and non-negative")
+        if max_connect_failures is not None and (
+            isinstance(max_connect_failures, bool)
+            or not isinstance(max_connect_failures, int)
+            or max_connect_failures <= 0
+        ):
+            raise ValueError("max_connect_failures must be a positive integer or None")
 
         self.port = port
         self.baudrate = baudrate
         self.reconnect_delay = reconnect_delay
         self.read_size = read_size
+        self.max_connect_failures = max_connect_failures
         self._connection_factory = connection_factory or _open_serial_connection
-        self._queue: asyncio.Queue[N100Sample | _EndOfSamples] = asyncio.Queue(maxsize=queue_size)
+        self._queue: asyncio.Queue[N100Sample | _EndOfSamples] = asyncio.Queue()
+        self._queue_size = queue_size
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self._stopped = False
         self._end_signalled = False
         self._exhausted = False
         self._worker_error: BaseException | None = None
+        self._worker_error_raised = False
         self._counters = _ReaderCounters()
         self.latest_imu: ImuSample | None = None
         self.latest_ahrs: AhrsSample | None = None
@@ -163,6 +186,9 @@ class AsyncIMUReader:
             decoder_rejected_candidates=counters.rejected_candidates,
             decoder_discarded_bytes=counters.discarded_bytes,
             last_error=counters.last_error,
+            decoder_header_checksum_errors=counters.header_checksum_errors,
+            decoder_payload_checksum_errors=counters.payload_checksum_errors,
+            connections_opened=counters.connections_opened,
         )
 
     @property
@@ -178,26 +204,35 @@ class AsyncIMUReader:
             return
         if self._stopped:
             raise RuntimeError("a stopped reader cannot be restarted")
+        if self._task is not None:
+            # The iterator has ended for good, so samples of a second worker could not be read.
+            raise RuntimeError("a reader that ended cannot be restarted; create a new one")
         self._task = asyncio.create_task(self._run(), name="fdilink-n100-reader")
         self._task.add_done_callback(self._worker_finished)
 
     async def stop(self) -> None:
-        """Stop the worker and wake any waiting consumer. Repeated calls are safe."""
+        """Stop the worker and wake any waiting consumer. Repeated calls are safe.
 
-        if self._stopped:
-            return
-        self._stopping = True
-        self._stopped = True
+        Returns once the worker has finished, also when an earlier ``stop()`` was cancelled
+        while it waited. An error that ended the worker is raised once: by the iterator if it
+        reached the end of the samples first, otherwise by ``stop()``.
+        """
+
+        if not self._stopped:
+            self._stopping = True
+            self._stopped = True
+            if self._task is not None:
+                self._task.cancel()
         task = self._task
         try:
             if task is not None:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                # asyncio.wait() does not raise the worker's CancelledError, so a
+                # CancelledError here means the caller of stop() was cancelled.
+                await asyncio.wait((task,))
+                self._raise_worker_error_once()
         finally:
-            self._task = None
+            if task is None or task.done():
+                self._task = None
             self._signal_end()
 
     async def __aenter__(self) -> AsyncIMUReader:  # noqa: PYI034
@@ -219,19 +254,29 @@ class AsyncIMUReader:
     async def __anext__(self) -> N100Sample:
         if self._exhausted:
             raise StopAsyncIteration
+        if self._task is None and not self._stopped:
+            raise RuntimeError("reader is not started; call start() or use 'async with'")
         item = await self._queue.get()
         if isinstance(item, _EndOfSamples):
             self._exhausted = True
-            if self._worker_error is not None:
-                raise self._worker_error
+            self._raise_worker_error_once()
             raise StopAsyncIteration
         return item
 
+    def _raise_worker_error_once(self) -> None:
+        error = self._worker_error
+        if error is not None and not self._worker_error_raised:
+            self._worker_error_raised = True
+            raise error
+
     async def _run(self) -> None:
+        connect_failures = 0
         while not self._stopping:
             writer: AsyncStreamWriter | None = None
             try:
                 reader, writer = await self._connection_factory(self.port, self.baudrate)
+                connect_failures = 0
+                self._counters.connections_opened += 1
                 await self._read_stream(reader)
                 if self._stopping:
                     return
@@ -242,6 +287,13 @@ class AsyncIMUReader:
                     return
                 self._counters.connection_errors += 1
                 self._counters.last_error = f"{type(exc).__name__}: {exc}"
+                if writer is None:
+                    connect_failures += 1
+                    if connect_failures == self.max_connect_failures:
+                        raise ConnectionError(
+                            f"could not open serial port {self.port!r} after "
+                            f"{connect_failures} attempts: {self._counters.last_error}"
+                        ) from exc
             finally:
                 if writer is not None:
                     await self._close_writer(writer)
@@ -253,35 +305,51 @@ class AsyncIMUReader:
 
     async def _read_stream(self, reader: asyncio.StreamReader) -> None:
         decoder = FrameDecoder()
-        while not self._stopping:
-            chunk = await reader.read(self.read_size)
-            if not chunk:
-                return
+        try:
+            while not self._stopping:
+                chunk = await reader.read(self.read_size)
+                if not chunk:
+                    return
+                self._decode(decoder, chunk)
+        finally:
+            if not self._stopping:
+                self._decode(decoder, None)
+            # The bytes that are still held are lost when the stream ends or the reader stops.
+            self._counters.discarded_bytes += len(decoder.buffered_bytes)
 
-            rejected_before = decoder.rejected_candidates
-            discarded_before = decoder.discarded_bytes
-            frames = decoder.feed(chunk)
-            self._counters.rejected_candidates += decoder.rejected_candidates - rejected_before
-            self._counters.discarded_bytes += decoder.discarded_bytes - discarded_before
+    def _decode(self, decoder: FrameDecoder, chunk: bytes | None) -> None:
+        """Count and publish the frames in ``chunk``; None means that the stream has ended."""
 
-            for frame in frames:
-                self._counters.frames_received += 1
-                host_monotonic_s = time.monotonic()
-                if frame.packet_id == PacketId.IMU:
-                    imu_sample = decode_imu(frame, host_monotonic_s=host_monotonic_s)
-                    self.latest_imu = imu_sample
-                    self._counters.imu_frames += 1
-                    self._publish(imu_sample)
-                elif frame.packet_id == PacketId.AHRS:
-                    ahrs_sample = decode_ahrs(frame, host_monotonic_s=host_monotonic_s)
-                    self.latest_ahrs = ahrs_sample
-                    self._counters.ahrs_frames += 1
-                    self._publish(ahrs_sample)
-                else:
-                    self._counters.unsupported_frames += 1
+        rejected_before = decoder.rejected_candidates
+        discarded_before = decoder.discarded_bytes
+        header_errors_before = decoder.header_checksum_errors
+        payload_errors_before = decoder.payload_checksum_errors
+        frames = decoder.finish() if chunk is None else decoder.feed(chunk)
+        counters = self._counters
+        counters.rejected_candidates += decoder.rejected_candidates - rejected_before
+        counters.discarded_bytes += decoder.discarded_bytes - discarded_before
+        counters.header_checksum_errors += decoder.header_checksum_errors - header_errors_before
+        counters.payload_checksum_errors += decoder.payload_checksum_errors - payload_errors_before
+
+        for frame in frames:
+            self._counters.frames_received += 1
+            host_monotonic_s = time.monotonic()
+            if frame.packet_id == PacketId.IMU:
+                imu_sample = decode_imu(frame, host_monotonic_s=host_monotonic_s)
+                self.latest_imu = imu_sample
+                self._counters.imu_frames += 1
+                self._publish(imu_sample)
+            elif frame.packet_id == PacketId.AHRS:
+                ahrs_sample = decode_ahrs(frame, host_monotonic_s=host_monotonic_s)
+                self.latest_ahrs = ahrs_sample
+                self._counters.ahrs_frames += 1
+                self._publish(ahrs_sample)
+            else:
+                self._counters.unsupported_frames += 1
 
     def _publish(self, sample: N100Sample) -> None:
-        if self._queue.full():
+        # The queue itself has no limit: the end marker must fit without pushing a sample out.
+        if self._queue.qsize() >= self._queue_size:
             self._queue.get_nowait()
             self._counters.dropped_samples += 1
         self._queue.put_nowait(sample)
@@ -307,9 +375,6 @@ class AsyncIMUReader:
         if self._end_signalled:
             return
         self._end_signalled = True
-        if self._queue.full():
-            self._queue.get_nowait()
-            self._counters.dropped_samples += 1
         self._queue.put_nowait(_END_OF_SAMPLES)
 
 

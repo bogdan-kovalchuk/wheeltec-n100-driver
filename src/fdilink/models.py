@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from struct import Struct
 
-from .codec import FDILinkError, FDILinkFrame, FrameLengthError
-from .protocol import AHRS_PAYLOAD_LENGTH, IMU_PAYLOAD_LENGTH, PacketId
+from .codec import FDILinkError, FDILinkFrame
+from .protocol import PacketId
 
 _IMU_STRUCT = Struct("<12fq")
 _AHRS_STRUCT = Struct("<10fq")
@@ -40,6 +40,13 @@ class Quaternion:
 
 @dataclass(frozen=True, slots=True)
 class ImuSample:
+    """Decoded IMU packet ``0x40``.
+
+    ``pressure_temperature_c`` holds payload bytes 44 to 47 read as float32. The vendor's
+    MSG_IMU table defines no field at that offset, so its meaning and unit are unverified; see
+    ``docs/protocol.md``.
+    """
+
     gyroscope_rad_s: Vector3
     accelerometer_m_s2: Vector3
     magnetometer_mg: Vector3
@@ -64,7 +71,7 @@ class AhrsSample:
 def decode_imu(frame: FDILinkFrame, *, host_monotonic_s: float | None = None) -> ImuSample:
     """Decode a 56-byte IMU payload."""
 
-    _require_packet(frame, PacketId.IMU, IMU_PAYLOAD_LENGTH)
+    _require_packet(frame, PacketId.IMU)
     values = _IMU_STRUCT.unpack(frame.payload)
     return ImuSample(
         gyroscope_rad_s=Vector3(*values[0:3]),
@@ -82,7 +89,7 @@ def decode_imu(frame: FDILinkFrame, *, host_monotonic_s: float | None = None) ->
 def decode_ahrs(frame: FDILinkFrame, *, host_monotonic_s: float | None = None) -> AhrsSample:
     """Decode a 48-byte AHRS payload."""
 
-    _require_packet(frame, PacketId.AHRS, AHRS_PAYLOAD_LENGTH)
+    _require_packet(frame, PacketId.AHRS)
     values = _AHRS_STRUCT.unpack(frame.payload)
     return AhrsSample(
         angular_rate_rad_s=Vector3(*values[0:3]),
@@ -94,17 +101,14 @@ def decode_ahrs(frame: FDILinkFrame, *, host_monotonic_s: float | None = None) -
     )
 
 
-def _require_packet(frame: FDILinkFrame, packet_id: PacketId, payload_length: int) -> None:
+def _require_packet(frame: FDILinkFrame, packet_id: PacketId) -> None:
+    # The payload length needs no check here: FDILinkFrame rejects a known packet ID with any
+    # other length (KnownPacketLengthError), and the struct sizes below equal those lengths.
     if not isinstance(frame, FDILinkFrame):
         raise TypeError("frame must be FDILinkFrame")
     if frame.packet_id != packet_id:
         raise PacketTypeError(
             f"decoder for packet 0x{packet_id:02X} received packet 0x{frame.packet_id:02X}"
-        )
-    if len(frame.payload) != payload_length:
-        raise FrameLengthError(
-            f"packet 0x{packet_id:02X} requires {payload_length} payload bytes, "
-            f"got {len(frame.payload)}"
         )
 
 

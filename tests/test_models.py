@@ -5,16 +5,20 @@ import struct
 import pytest
 
 from fdilink import (
+    AHRS_PAYLOAD_LENGTH,
+    IMU_PAYLOAD_LENGTH,
     AhrsSample,
     EulerAngles,
     FDILinkFrame,
     ImuSample,
+    KnownPacketLengthError,
     PacketId,
     PacketTypeError,
     Quaternion,
     Vector3,
     decode_ahrs,
     decode_imu,
+    models,
 )
 
 
@@ -72,3 +76,14 @@ def test_typed_decoder_rejects_non_frame_input() -> None:
         decode_imu(bytes(56))  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="FDILinkFrame"):
         decode_ahrs(bytes(48))  # type: ignore[arg-type]
+
+
+def test_payload_structs_match_the_known_lengths_that_frames_enforce() -> None:
+    # decode_imu and decode_ahrs rely on this: a frame with a known packet ID cannot exist with
+    # any other payload length, so the typed decoders do not check the length again.
+    assert models._IMU_STRUCT.size == IMU_PAYLOAD_LENGTH == 56
+    assert models._AHRS_STRUCT.size == AHRS_PAYLOAD_LENGTH == 48
+    with pytest.raises(KnownPacketLengthError):
+        FDILinkFrame(PacketId.IMU, sequence=0, payload=bytes(AHRS_PAYLOAD_LENGTH))
+    with pytest.raises(KnownPacketLengthError):
+        FDILinkFrame(PacketId.AHRS, sequence=0, payload=bytes(IMU_PAYLOAD_LENGTH))

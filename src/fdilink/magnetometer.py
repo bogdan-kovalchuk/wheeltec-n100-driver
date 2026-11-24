@@ -12,6 +12,9 @@ from typing import Protocol, cast
 
 import serial  # type: ignore[import-untyped]
 
+from .codec import FDILinkError, PayloadChecksumError, crc8, parse_frame
+from .protocol import FRAME_OVERHEAD, FRAME_START
+
 MAGNETOMETER_CALIBRATION_2D_COMMAND = b"#fmagcal2d\r\n"
 
 _PROGRESS_PATTERN = re.compile(r"\bNow:\s*(\d{1,3})\s+percent\b")
@@ -31,6 +34,18 @@ class N100TransportError(N100MagnetometerError):
 
 class N100CalibrationProtocolError(N100MagnetometerError):
     """Raised when the serial transport does not follow the calibration protocol."""
+
+
+class N100PortCloseError(N100TransportError):
+    """Raised when the port cannot be closed after a calibration attempt ended.
+
+    ``result`` holds what the device reported before the close failed, so a device that
+    reported 100 percent is not shown as a failed calibration.
+    """
+
+    def __init__(self, message: str, result: CalibrationResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 class CalibrationState(str, Enum):
@@ -89,7 +104,10 @@ class _SerialPort(Protocol):
     def reset_input_buffer(self) -> None: ...
     def write(self, data: bytes) -> int: ...
 
-    def readline(self) -> bytes: ...
+    @property
+    def in_waiting(self) -> int: ...
+
+    def read(self, size: int) -> bytes: ...
 
     def close(self) -> None: ...
 
@@ -121,6 +139,96 @@ def _default_serial_factory(
             write_timeout=write_timeout,
         ),
     )
+
+
+# Bytes of an unfinished line kept between reads. The longest documented device line, the
+# vendor's progress example, is 121 bytes; 256 bytes keeps such a line whole while binary
+# telemetry without a line ending cannot grow the buffer.
+_MAX_PENDING_LINE_BYTES = 256
+# The device's replies are ASCII, so any byte from 0x80 up ends one: the start (0xFC) and end
+# (0xFD) bytes of every FDI-Link frame, and the full stop "。" that follows "percent" in the
+# vendor's progress example, in UTF-8 or GBK.
+_LINE_ENDING = re.compile(rb"[\r\n\x80-\xff]")
+
+
+class _TelemetryFilter:
+    """Remove complete FDI-Link frames, so their payload is not read as reply text.
+
+    A frame with a valid header, length and end marker but a damaged payload is removed too: text
+    from damaged data is no evidence of a reply. A removed frame leaves its start byte, which ends
+    a line. A possible frame is held until it is complete (at most ``MAX_FRAME_LENGTH`` bytes);
+    bytes that turn out not to be a frame pass through unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._held = bytearray()
+
+    def feed(self, data: bytes) -> bytes:
+        self._held.extend(data)
+        text = bytearray()
+        while self._held:
+            start = self._held.find(FRAME_START)
+            if start < 0:
+                return bytes(text) + self.release()
+            text += self._held[:start]
+            del self._held[:start]
+            if len(self._held) < 5:
+                break
+            length = 1
+            if crc8(self._held[:4]) == self._held[4]:
+                frame_length = self._held[2] + FRAME_OVERHEAD
+                if len(self._held) < frame_length:
+                    break
+                try:
+                    parse_frame(self._held[:frame_length])
+                except PayloadChecksumError:
+                    length = frame_length
+                except FDILinkError:
+                    pass
+                else:
+                    length = frame_length
+            text.append(FRAME_START)
+            del self._held[:length]
+        return bytes(text)
+
+    def release(self) -> bytes:
+        """Return and clear the held bytes: no frame is being received any more."""
+
+        held = bytes(self._held)
+        self._held.clear()
+        return held
+
+
+class _LineSplitter:
+    """Join serial reads into ASCII lines that end with CR, LF or a non-ASCII byte."""
+
+    def __init__(self) -> None:
+        self._pending = bytearray()
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._pending)
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self._pending.extend(data)
+        *complete, unfinished = _LINE_ENDING.split(self._pending)
+        self._pending = bytearray(unfinished[-_MAX_PENDING_LINE_BYTES:])
+        return [line for line in complete if line]
+
+    def take_complete_progress(self) -> bytes | None:
+        """Return and clear the pending text if it is a whole progress report.
+
+        Called when a read returned no bytes. "Now: N percent" already holds the whole
+        number, so it cannot become another report; text such as "Now: 10" or "*#OK" can
+        still continue and stays pending.
+        """
+
+        event = parse_calibration_line(self.pending)
+        if event is None or event.progress_percent is None:
+            return None
+        line = self.pending
+        self._pending.clear()
+        return line
 
 
 def parse_calibration_line(line: bytes | str) -> CalibrationEvent | None:
@@ -223,8 +331,9 @@ class N100MagnetometerClient:
         if connection is None:
             return CalibrationResult(CalibrationState.CANCELLED, ())
         if self._cancelled(cancel_event):
-            self._close(connection)
-            return CalibrationResult(CalibrationState.CANCELLED, ())
+            cancelled = CalibrationResult(CalibrationState.CANCELLED, ())
+            self._close(connection, cancelled)
+            return cancelled
 
         try:
             result = self._run_calibration(
@@ -237,13 +346,15 @@ class N100MagnetometerClient:
             self._close_after_error(connection)
             raise
 
-        self._close(connection)
+        self._close(connection, result)
         return result
 
     def _open_serial(self, cancel_event: _CancellationFlag | None) -> _SerialPort | None:
-        for attempt in range(self.busy_retries + 1):
+        attempts = 0
+        while True:
             if self._cancelled(cancel_event):
                 return None
+            attempts += 1
             try:
                 return self._serial_factory(
                     port=self.port,
@@ -254,12 +365,11 @@ class N100MagnetometerClient:
             except (OSError, serial.SerialException) as exc:
                 if self._cancelled(cancel_event):
                     return None
-                if attempt == self.busy_retries:
+                if attempts > self.busy_retries:
                     raise N100PortBusyError(
-                        f"could not open serial port {self.port!r} after {attempt + 1} attempt(s)"
+                        f"could not open serial port {self.port!r} after {attempts} attempt(s)"
                     ) from exc
                 self._sleep(self.busy_retry_delay)
-        raise AssertionError("serial retry loop terminated unexpectedly")
 
     def _run_calibration(
         self,
@@ -286,6 +396,8 @@ class N100MagnetometerClient:
 
         deadline = self._clock() + timeout
         events: list[CalibrationEvent] = []
+        telemetry = _TelemetryFilter()
+        lines = _LineSplitter()
         while True:
             if self._cancelled(cancel_event):
                 return CalibrationResult(CalibrationState.CANCELLED, tuple(events))
@@ -293,22 +405,39 @@ class N100MagnetometerClient:
                 return CalibrationResult(CalibrationState.TIMED_OUT, tuple(events))
 
             try:
-                raw_line = connection.readline()
+                # Not readline(): it returns at a line feed or after a silent read timeout, so
+                # steady telemetry could keep it past the deadline. read() waits for one byte
+                # at most and takes what has already arrived.
+                received = connection.read(max(1, connection.in_waiting))
             except (OSError, serial.SerialException) as exc:
                 raise N100TransportError("failed while reading calibration status") from exc
-            if not isinstance(raw_line, bytes):
-                raise N100CalibrationProtocolError("serial readline() must return bytes")
+            if not isinstance(received, bytes):
+                raise N100CalibrationProtocolError("serial read() must return bytes")
             if self._cancelled(cancel_event):
                 return CalibrationResult(CalibrationState.CANCELLED, tuple(events))
+            if self._clock() >= deadline:
+                # A reply that a read returned after the deadline came too late.
+                return CalibrationResult(CalibrationState.TIMED_OUT, tuple(events))
 
-            event = parse_calibration_line(raw_line)
-            if event is None:
-                continue
-            events.append(event)
-            if on_event is not None:
-                on_event(event)
-            if event.state is CalibrationState.DEVICE_REPORTED_COMPLETE:
-                return CalibrationResult(CalibrationState.DEVICE_REPORTED_COMPLETE, tuple(events))
+            # A read without bytes ends a held frame: telemetry does not pause inside one.
+            complete_lines = lines.feed(
+                telemetry.feed(received) if received else telemetry.release()
+            )
+            if not received:
+                silent_line = lines.take_complete_progress()
+                if silent_line is not None:
+                    complete_lines.append(silent_line)
+            for line in complete_lines:
+                event = parse_calibration_line(line)
+                if event is None:
+                    continue
+                events.append(event)
+                if on_event is not None:
+                    on_event(event)
+                if event.state is CalibrationState.DEVICE_REPORTED_COMPLETE:
+                    return CalibrationResult(
+                        CalibrationState.DEVICE_REPORTED_COMPLETE, tuple(events)
+                    )
 
     @staticmethod
     def _cancelled(cancel_event: _CancellationFlag | None) -> bool:
@@ -322,11 +451,11 @@ class N100MagnetometerClient:
             pass
 
     @staticmethod
-    def _close(connection: _SerialPort) -> None:
+    def _close(connection: _SerialPort, result: CalibrationResult) -> None:
         try:
             connection.close()
         except (OSError, serial.SerialException) as exc:
-            raise N100TransportError("failed to close serial port") from exc
+            raise N100PortCloseError("failed to close serial port", result) from exc
 
 
 __all__ = [
@@ -338,6 +467,7 @@ __all__ = [
     "N100MagnetometerClient",
     "N100MagnetometerError",
     "N100PortBusyError",
+    "N100PortCloseError",
     "N100TransportError",
     "parse_calibration_line",
 ]

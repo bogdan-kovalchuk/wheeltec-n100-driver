@@ -34,6 +34,7 @@ from .magnetometer import (
     N100MagnetometerClient,
     N100MagnetometerError,
     N100PortBusyError,
+    N100PortCloseError,
     N100TransportError,
     parse_calibration_line,
 )
@@ -63,7 +64,7 @@ from .protocol import (
 )
 from .transforms import AxisSign, EulerTransform
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AHRS_PAYLOAD_LENGTH",
@@ -104,6 +105,7 @@ __all__ = [
     "N100MagnetometerClient",
     "N100MagnetometerError",
     "N100PortBusyError",
+    "N100PortCloseError",
     "N100Sample",
     "N100TransportError",
     "PacketId",

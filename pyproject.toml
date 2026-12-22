@@ -1,5 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+# An exact version, so that the same revision is always built by the same backend.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -32,12 +33,29 @@ dependencies = [
 fdilink = "fdilink.cli:main"
 
 [project.optional-dependencies]
+analysis = [
+  "matplotlib>=3.10",
+  "numpy>=2.2",
+]
+# Exact versions, so that a check gives the same result until this list is changed. Where the
+# newest release needs a newer Python, older ones get the last release that supports them. NumPy
+# and matplotlib are pinned here for the tests; the analysis extra keeps its ranges for users.
 dev = [
-  "build>=1.2",
-  "mypy>=1.11",
-  "pytest>=8.3",
-  "pytest-asyncio>=0.24",
-  "ruff>=0.6",
+  "build==1.6.1",
+  "coverage==7.16.2; python_version < '3.11'",
+  "coverage==7.18.0; python_version >= '3.11'",
+  "hypothesis==6.168.5; python_version < '3.11'",
+  "hypothesis==6.177.3; python_version >= '3.11'",
+  "matplotlib==3.10.9; python_version < '3.11'",
+  "matplotlib==3.11.2; python_version >= '3.11'",
+  "mypy==2.5.0",
+  "numpy==2.2.6; python_version < '3.11'",
+  "numpy==2.4.6; python_version == '3.11'",
+  "numpy==2.5.5; python_version >= '3.12'",
+  "pytest==9.2.0",
+  "pytest-asyncio==1.5.0",
+  "pytest-cov==7.1.0",
+  "ruff==0.17.8",
 ]
 
 [project.urls]
@@ -53,9 +71,20 @@ packages = ["src/fdilink"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
+# Warnings are errors, so a deprecation or a numerical warning fails the run.
+filterwarnings = ["error"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.coverage.run]
+# Count branches as well as lines, so an untested side of an `if` shows in the summary.
+branch = true
+
+[tool.coverage.report]
+# Line-and-branch coverage floor (percent); a coverage run below it fails.
+fail_under = 90
+show_missing = true
 
 [tool.ruff]
 target-version = "py310"
